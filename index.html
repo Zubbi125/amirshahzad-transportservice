@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <title>Amir Shahzad Transport Log</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- SheetJS for Excel Export -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;700;900&display=swap');
+        body { 
+            font-family: 'Inter', sans-serif; 
+            -webkit-tap-highlight-color: transparent;
+            user-select: none;
+            overscroll-behavior-y: contain;
+        }
+        .animate-in { animation: fadeIn 0.3s ease-out; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        
+        #loading-overlay {
+            position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+            background: #1e3a8a; display: flex; align-items: center;
+            justify-content: center; z-index: 9999; transition: opacity 0.5s;
+        }
+        input, select, textarea { user-select: text; }
+        .no-scrollbar::-webkit-scrollbar { display: none; }
+
+        @media print {
+            nav, header, .no-print { display: none !important; }
+            .print-only { display: block !important; }
+            body { background: white; color: black; }
+            .print-card { border: 1px solid #eee; margin-bottom: 1rem; break-inside: avoid; }
+        }
+    </style>
+</head>
+<body class="bg-slate-50 text-slate-900">
+
+    <div id="loading-overlay">
+        <div class="text-center">
+            <div class="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-white mx-auto mb-4"></div>
+            <h1 class="text-white font-black uppercase tracking-widest text-xs italic">Amir Cloud Sync</h1>
+        </div>
+    </div>
+
+    <div id="root"></div>
+
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-app.js";
+        import { getFirestore, collection, addDoc, onSnapshot, query, orderBy, limit } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-firestore.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signOut, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js";
+
+        let db, auth, appId;
+
+        // Initialize state
+        let state = {
+            user: null,
+            view: 'feed',
+            entries: [],
+            searchTerm: '',
+            isCustomVehicle: false,
+            selectedVehicleType: '',
+            authError: null
+        };
+
+        async function initSystem() {
+            let config = null;
+
+            // 1. Check environment variable first (Canvas/Development)
+            try {
+                config = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : 'null');
+            } catch (e) { config = null; }
+
+            // 2. If no environment config (like GitHub Pages), check LocalStorage
+            if (!config) {
+                const savedConfig = localStorage.getItem('amir_fb_config');
+                if (savedConfig) { 
+                    try {
+                        config = JSON.parse(savedConfig); 
+                    } catch(e) { config = null; }
+                } 
+            }
+
+            // 3. If still no config, show Setup UI (Essential for GitHub)
+            if (!config) {
+                renderSetup();
+                hideLoading();
+                return;
+            }
+
+            try {
+                const app = initializeApp(config);
+                auth = getAuth(app);
+                db = getFirestore(app);
+                appId = typeof __app_id !== 'undefined' ? __app_id : 'transport-log-amir-001';
+                
+                onAuthStateChanged(auth, (user) => {
+                    state.user = user;
+                    state.authError = null;
+                    if (user) { subscribeToCentralSync(); }
+                    render();
+                });
+
+                // Handle automated auth if token exists, otherwise anonymous
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                hideLoading();
+            } catch (err) {
+                // If initialization fails, clear storage and allow reset
+                localStorage.removeItem('amir_fb_config');
+                console.error("Firebase Init Error:", err);
+                renderSetup("Sync Error. Please check your configuration and try again.");
+                hideLoading();
+            }
+        }
+
+        function hideLoading() {
+            const overlay = document.getElementById('loading-overlay');
+            if(overlay) {
+                overlay.style.opacity = '0';
+                setTimeout(() => overlay.remove(), 500);
+            }
+        }
+
+        const MASTER_VEHICLE_LIST = [
+            { no: 'JT-1210', type: 'TRUCK' }, { no: 'TKB-797', type: 'TRUCK' }, { no: 'JT-5091', type: 'TRUCK' },
+            { no: 'NAB-340', type: 'TRUCK' }, { no: 'TKJ-019', type: 'TRUCK' }, { no: 'JT-7601', type: 'TRUCK' },
+            { no: 'TKM-859', type: 'TRUCK' }, { no: 'TAE-525', type: 'TRUCK' }, { no: 'LS-8149', type: 'TRUCK' },
+            { no: 'JY-1107', type: 'MAZDA' }, { no: 'JT-3781', type: 'TRUCK' }, { no: 'JX-5366', type: 'MAZDA' },
+            { no: 'JZ-3423', type: 'MAZDA' }, { no: 'KV-9743', type: 'SUZUKI' }, { no: 'TAA-613', type: 'TRUCK' },
+            { no: 'JY-9755', type: 'MAZDA' }, { no: 'JZ-5669', type: 'MAZDA' }, { no: 'JZ-0198', type: 'MAZDA' },
+            { no: 'JY-8975', type: 'MAZDA' }, { no: 'JX-1009', type: 'TRUCK' }, { no: 'JT-5869', type: 'TRUCK' },
+            { no: 'JY-0740', type: 'MAZDA' }, { no: 'JY-2672', type: 'MAZDA' }, { no: 'JZ-5236', type: 'MAZDA' },
+            { no: 'JY-1373', type: 'MAZDA' }, { no: 'TKB-799', type: 'TRUCK' }, { no: 'JT-6692', type: 'TRUCK' },
+            { no: 'PX-3664', type: 'MAZDA' }, { no: 'KU-7245', type: 'SUZUKI' }, { no: 'JT-3589', type: 'TRUCK' },
+            { no: 'JX-5695', type: 'MAZDA' }, { no: 'JZ-7789', type: 'MAZDA' }, { no: 'TIS-105', type: 'TRUCK' },
+            { no: 'JZ-8732', type: 'MAZDA' }, { no: 'TAH-814', type: 'TRUCK' }, { no: 'JZ-0247', type: 'MAZDA' },
+            { no: 'TKE-114', type: 'MAZDA' }, { no: 'JU-1124', type: 'MAZDA' }, { no: 'JY-9716', type: 'TRUCK' },
+            { no: 'JX-0881', type: 'MAZDA' }
+        ];
+
+        function render() {
+            const root = document.getElementById('root');
+            if (!state.user) {
+                root.innerHTML = renderLogin();
+            } else {
+                root.innerHTML = `
+                    <div class="min-h-screen flex flex-col pb-32">
+                        ${renderHeader()}
+                        <main class="flex-grow p-4 max-w-4xl mx-auto w-full">
+                            ${state.view === 'feed' ? renderFeed() : state.view === 'add' ? renderAddForm() : renderSummary()}
+                        </main>
+                        ${renderNav()}
+                    </div>
+                `;
+            }
+            lucide.createIcons();
+        }
+
+        function renderSetup(errorMsg = "") {
+            document.getElementById('root').innerHTML = `
+                <div class="h-screen flex items-center justify-center bg-blue-900 p-6">
+                    <div class="bg-white p-8 rounded-[2rem] shadow-xl w-full max-w-md text-center space-y-6 animate-in">
+                        <i data-lucide="cloud-cog" class="mx-auto w-12 h-12 text-blue-600"></i>
+                        <h2 class="text-xl font-black uppercase tracking-tighter">Sync Setup</h2>
+                        <p class="text-[10px] text-slate-400 font-bold uppercase tracking-widest">Connect to GitHub/Firebase Cloud</p>
+                        ${errorMsg ? `<p class="text-red-500 text-[10px] font-bold uppercase">${errorMsg}</p>` : ''}
+                        <textarea id="config-input" class="w-full h-32 p-4 bg-slate-50 border-0 ring-1 ring-slate-200 rounded-2xl text-[10px] font-mono outline-none focus:ring-2 focus:ring-blue-600" placeholder='Paste Firebase Config JSON here'></textarea>
+                        <button onclick="window.saveConfig()" class="w-full bg-blue-600 text-white py-5 rounded-2xl font-black uppercase tracking-widest text-xs shadow-lg active:scale-95 transition-all">Start Cloud Engine</button>
+                        <p class="text-[9px] text-slate-300 font-medium">This is required once for GitHub hosting.</p>
+                    </div>
+                </div>
+            `;
+            lucide.createIcons();
+        }
+
+        function renderLogin() {
+            return `
+                <div class="h-screen bg-blue-900 flex items-center justify-center p-6">
+                    <div class="bg-white w-full max-w-md rounded-[2.5rem] p-10 text-center space-y-8 shadow-2xl animate-in">
+                        <div class="w-20 h-20 bg-blue-50 rounded-3xl flex items-center justify-center mx-auto">
+                            <i data-lucide="truck" class="text-blue-700 w-10 h-10"></i>
+                        </div>
+                        <h1 class="text-3xl font-black uppercase tracking-tighter text-slate-900">Amir Transport</h1>
+                        <div class="space-y-3">
+                            <button onclick="window.appLogin()" class="w-full bg-slate-900 text-white py-5 rounded-2xl font-black flex items-center justify-center gap-3 active:scale-95 shadow-xl transition-all">
+                                <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" class="w-5 h-5 bg-white rounded-full p-0.5">
+                                Sign in with Google
+                            </button>
+                            <button onclick="window.appLoginAnon()" class="w-full bg-slate-50 text-slate-400 py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest active:scale-95 transition-all">
+                                Continue as Guest
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderHeader() {
+            return `
+                <header class="bg-white border-b border-slate-100 px-6 py-5 sticky top-0 z-50 flex justify-between items-center safe-top no-print">
+                    <h1 class="font-black uppercase text-xs tracking-widest text-slate-900">Cloud <span class="text-blue-600">Sync</span></h1>
+                    <div class="flex items-center gap-3">
+                        <p class="text-[10px] font-black text-blue-700 uppercase tracking-tighter">${state.user.displayName || 'Guest User'}</p>
+                        <button onclick="window.appLogout()" class="text-slate-400 hover:text-red-500"><i data-lucide="power" class="w-4 h-4"></i></button>
+                    </div>
+                </header>
+            `;
+        }
+
+        function renderNav() {
+            return `
+                <nav class="fixed bottom-8 left-1/2 -translate-x-1/2 bg-slate-900/95 backdrop-blur shadow-2xl rounded-[2.5rem] p-3 flex items-center gap-2 z-50 no-print">
+                    <button onclick="window.setView('feed')" class="px-8 py-4 rounded-[1.8rem] ${state.view === 'feed' ? 'bg-blue-600 text-white' : 'text-slate-500'}">
+                        <i data-lucide="layout-grid" class="w-5 h-5"></i>
+                    </button>
+                    <button onclick="window.setView('add')" class="w-16 h-16 bg-white text-blue-900 rounded-full flex items-center justify-center shadow-xl -mt-8 border-4 border-slate-900">
+                        <i data-lucide="plus" class="w-10 h-10"></i>
+                    </button>
+                    <button onclick="window.setView('summary')" class="px-8 py-4 rounded-[1.8rem] ${state.view === 'summary' ? 'bg-blue-600 text-white' : 'text-slate-500'}">
+                        <i data-lucide="download" class="w-5 h-5"></i>
+                    </button>
+                </nav>
+            `;
+        }
+
+        function renderFeed() {
+            const filtered = state.entries.filter(e => JSON.stringify(e).toLowerCase().includes(state.searchTerm.toLowerCase()));
+            return `
+                <div class="space-y-4 animate-in">
+                    <div class="flex gap-2 no-print">
+                        <input type="text" placeholder="Search logs..." class="flex-grow pl-6 pr-6 py-5 bg-white rounded-3xl shadow-sm outline-none ring-1 ring-slate-100 focus:ring-2 focus:ring-blue-600 font-bold" oninput="window.setSearch(this.value)" value="${state.searchTerm}">
+                        <button onclick="window.printReport()" class="bg-white p-5 rounded-3xl shadow-sm ring-1 ring-slate-100 text-slate-400 hover:text-blue-600">
+                            <i data-lucide="printer" class="w-5 h-5"></i>
+                        </button>
+                    </div>
+                    
+                    ${filtered.length === 0 ? `<div class="py-24 text-center text-slate-300 font-black uppercase text-[10px]">No Logs Found</div>` : 
+                    filtered.map(entry => `
+                        <div class="bg-white p-6 rounded-[2.5rem] shadow-sm border border-slate-50 print-card">
+                            <div class="flex justify-between items-start mb-4">
+                                <div>
+                                    <div class="flex items-center gap-2 mb-1">
+                                        <span class="text-[8px] font-black bg-blue-100 text-blue-700 px-2.5 py-1 rounded-full uppercase">${entry.vehicleType}</span>
+                                        <span class="text-[8px] font-black bg-slate-100 text-slate-500 px-2.5 py-1 rounded-full uppercase">GP: ${entry.gatepassId || 'N/A'}</span>
+                                    </div>
+                                    <h3 class="font-black text-slate-900 text-xl uppercase">${entry.vehicleNumber}</h3>
+                                    <p class="text-[10px] text-slate-400 font-bold uppercase">${entry.date} | REQ: ${entry.requestId || 'N/A'}</p>
+                                </div>
+                                <div class="bg-slate-50 px-5 py-3 rounded-3xl text-right">
+                                    <p class="text-2xl font-black text-blue-900 leading-none">${entry.qty}</p>
+                                    <p class="text-[10px] font-black text-slate-400 uppercase">${entry.mtr}</p>
+                                </div>
+                            </div>
+                            <div class="grid grid-cols-2 gap-2 text-[11px] font-bold text-slate-600 mb-3 uppercase">
+                                <div class="truncate">F: ${entry.fromLocation}</div>
+                                <div class="truncate text-right">T: ${entry.toLocation}</div>
+                            </div>
+                            <div class="pt-3 border-t border-slate-50 space-y-1">
+                                <p class="text-[9px] font-black text-slate-400 uppercase">Party: <span class="text-slate-800">${entry.party || '-'}</span> | Labour: <span class="text-slate-800">${entry.labour || '0'}</span></p>
+                                <p class="text-[10px] text-slate-500 italic leading-relaxed">${entry.description || 'No description'}</p>
+                            </div>
+                        </div>
+                    `).join('')}
+                </div>
+            `;
+        }
+
+        function renderAddForm() {
+            return `
+                <div class="bg-white rounded-[3rem] shadow-2xl overflow-hidden animate-in">
+                    <div class="bg-slate-900 p-8 text-white text-center">
+                        <h2 class="font-black uppercase tracking-[0.2em] text-xs">New Transport Entry</h2>
+                    </div>
+                    <form onsubmit="window.handleFormSubmit(event)" class="p-8 space-y-5">
+                        <div class="grid grid-cols-2 gap-4">
+                            <div class="space-y-1">
+                                <label class="text-[9px] font-black uppercase text-slate-400 ml-3">Date</label>
+                                <input name="date" type="date" required class="w-full p-4 bg-slate-50 rounded-2xl ring-1 ring-slate-100 font-bold" value="${new Date().toISOString().split('T')[0]}">
+                            </div>
+                            <div class="space-y-1">
+                                <label class="text-[9px] font-black uppercase text-slate-400 ml-3">Gatepass ID (Optional)</label>
+                                <input name="gatepassId" placeholder="GP#" class="w-full p-4 bg-slate-50 rounded-2xl ring-1 ring-slate-100 font-black">
+                            </div>
+                        </div>
+
+                        <div class="grid grid-cols-2 gap-4">
+                            <div class="space-y-1">
+                                <label class="text-[9px] font-black uppercase text-slate-400 ml-3">Request ID</label>
+                                <input name="requestId" placeholder="REQ#" class="w-full p-4 bg-slate-50 rounded-2xl ring-1 ring-slate-100 font-black">
+                            </div>
+                            <div class="space-y-1">
+                                <label class="text-[9px] font-black uppercase text-slate-400 ml-3">Vehicle</label>
+                                <select onchange="window.handleVehicleSelect(this.value)" class="w-full p-4 bg-slate-50 rounded-2xl font-black ring-1 ring-slate-100 appearance-none">
+                                    <option value="">Choose...</option>
+                                    ${MASTER_VEHICLE_LIST.map(v => `<option value="${v.no}|${v.type}">${v.no} (${v.type})</option>`).join('')}
+                                    <option value="CUSTOM">+ Other</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <div id="custom-vehicle-fields" class="${state.isCustomVehicle ? '' : 'hidden'} grid grid-cols-2 gap-4">
+                            <div class="space-y-1">
+                                <label class="text-[9px] font-black uppercase text-slate-400 ml-3">Vehicle Number</label>
+                                <input name="customNumber" placeholder="Ex: ABC-123" class="w-full p-4 bg-blue-50 rounded-2xl uppercase font-black">
+                            </div>
+                            <div class="space-y-1">
+                                <label class="text-[9px] font-black uppercase text-slate-400 ml-3">Type</label>
+                                <select name="customType" class="w-full p-4 bg-blue-50 rounded-2xl font-black">
+                                    <option>MAZDA</option><option>SUZUKI</option><option>SHEHZORE</option><option>TRUCK</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <div class="grid grid-cols-2 gap-4">
+                            <input name="fromLocation" placeholder="From" required class="w-full p-4 bg-slate-50 rounded-2xl ring-1 ring-slate-100 font-bold">
+                            <input name="toLocation" placeholder="To" required class="w-full p-4 bg-slate-50 rounded-2xl ring-1 ring-slate-100 font-bold">
+                        </div>
+
+                        <div class="grid grid-cols-2 gap-4">
+                            <input name="qty" placeholder="Qty" type="number" required class="w-full p-4 bg-slate-50 rounded-2xl font-black text-blue-900">
+                            <select name="mtr" class="w-full p-4 bg-slate-50 rounded-2xl font-black">
+                                <option>Mtr</option><option>Kg</option><option>Nos</option>
+                            </select>
+                        </div>
+
+                        <div class="space-y-4">
+                            <input name="party" placeholder="Party Name" class="w-full p-4 bg-slate-50 rounded-2xl ring-1 ring-slate-100 font-bold">
+                            <input name="labour" placeholder="Labour" type="number" class="w-full p-4 bg-slate-50 rounded-2xl ring-1 ring-slate-100 font-bold">
+                            <textarea name="description" placeholder="Description..." class="w-full p-4 bg-slate-50 rounded-2xl ring-1 ring-slate-100 min-h-[80px]"></textarea>
+                            <input name="remarks" placeholder="Remarks" class="w-full p-4 bg-slate-50 rounded-2xl ring-1 ring-slate-100 font-bold">
+                        </div>
+
+                        <button type="submit" class="w-full bg-blue-700 text-white font-black py-5 rounded-[2rem] shadow-xl active:scale-95 transition-all uppercase tracking-widest text-xs mt-4">Sync to Cloud</button>
+                    </form>
+                </div>
+            `;
+        }
+
+        function renderSummary() {
+            return `
+                <div class="space-y-6 animate-in">
+                    <div class="bg-white p-8 rounded-[3rem] shadow-sm border border-slate-100 text-center">
+                        <i data-lucide="file-text" class="w-12 h-12 text-blue-600 mx-auto mb-4"></i>
+                        <h2 class="text-xl font-black uppercase tracking-tighter mb-2">Reports & Exports</h2>
+                        <p class="text-[10px] font-black text-slate-400 uppercase tracking-widest leading-relaxed px-6">Generate Daily or Monthly data backups for Excel or PDF</p>
+                    </div>
+
+                    <div class="grid grid-cols-1 gap-4">
+                        <button onclick="window.exportToExcel('daily')" class="bg-white p-6 rounded-[2.5rem] shadow-sm border border-slate-100 flex items-center justify-between group hover:border-green-200 transition-all">
+                            <div class="text-left">
+                                <p class="text-xs font-black uppercase text-slate-900">Export Daily Data</p>
+                                <p class="text-[9px] font-bold text-slate-400 uppercase mt-1">Excel (.xlsx) - Today Only</p>
+                            </div>
+                            <div class="w-12 h-12 bg-green-50 rounded-2xl flex items-center justify-center text-green-600 group-hover:scale-110 transition-transform">
+                                <i data-lucide="file-spreadsheet"></i>
+                            </div>
+                        </button>
+
+                        <button onclick="window.exportToExcel('monthly')" class="bg-white p-6 rounded-[2.5rem] shadow-sm border border-slate-100 flex items-center justify-between group hover:border-blue-200 transition-all">
+                            <div class="text-left">
+                                <p class="text-xs font-black uppercase text-slate-900">Export Monthly Data</p>
+                                <p class="text-[9px] font-bold text-slate-400 uppercase mt-1">Excel (.xlsx) - Current Month</p>
+                            </div>
+                            <div class="w-12 h-12 bg-blue-50 rounded-2xl flex items-center justify-center text-blue-600 group-hover:scale-110 transition-transform">
+                                <i data-lucide="database"></i>
+                            </div>
+                        </button>
+
+                        <button onclick="window.printReport()" class="bg-slate-900 p-6 rounded-[2.5rem] shadow-xl flex items-center justify-between group hover:bg-black transition-all">
+                            <div class="text-left text-white">
+                                <p class="text-xs font-black uppercase">Print / Save as PDF</p>
+                                <p class="text-[9px] font-bold text-slate-400 uppercase mt-1">Professional Formatted Report</p>
+                            </div>
+                            <div class="w-12 h-12 bg-white/10 rounded-2xl flex items-center justify-center text-white">
+                                <i data-lucide="printer"></i>
+                            </div>
+                        </button>
+                    </div>
+                </div>
+            `;
+        }
+
+        // --- ACTIONS ---
+        window.saveConfig = () => {
+            const val = document.getElementById('config-input').value.trim();
+            if(!val) return;
+            try { 
+                const parsed = JSON.parse(val); 
+                if(!parsed.apiKey || !parsed.projectId) throw new Error();
+                localStorage.setItem('amir_fb_config', val); 
+                window.location.reload(); 
+            }
+            catch(e) { alert("Invalid Firebase Configuration JSON. Please copy the object exactly as provided by Firebase Console."); }
+        };
+
+        window.appLogin = async () => {
+            try { await signInWithPopup(auth, new GoogleAuthProvider()); }
+            catch(e) { alert("Google Sign-in failed. Check if Authorized Domains includes your current URL in Firebase Console."); }
+        };
+
+        window.appLoginAnon = async () => {
+            try { await signInAnonymously(auth); }
+            catch(e) { alert("Guest login failed."); }
+        };
+
+        window.appLogout = () => signOut(auth);
+        window.setView = (view) => { state.view = view; render(); };
+        window.setSearch = (v) => { state.searchTerm = v; render(); };
+        window.printReport = () => window.print();
+
+        window.exportToExcel = (type) => {
+            const now = new Date();
+            const todayStr = now.toISOString().split('T')[0];
+            const monthStr = todayStr.substring(0, 7);
+
+            const filteredData = state.entries.filter(e => {
+                if (type === 'daily') return e.date === todayStr;
+                return e.date && e.date.startsWith(monthStr);
+            });
+
+            if (filteredData.length === 0) {
+                alert(`No data found for this ${type === 'daily' ? 'day' : 'month'}.`);
+                return;
+            }
+
+            const excelRows = filteredData.map(e => ({
+                Date: e.date,
+                'Gatepass ID': e.gatepassId || '',
+                'Request ID': e.requestId || '',
+                'Vehicle Number': e.vehicleNumber,
+                'Vehicle Type': e.vehicleType,
+                'From Location': e.fromLocation,
+                'To Location': e.toLocation,
+                Quantity: e.qty,
+                Unit: e.mtr,
+                Party: e.party || '',
+                Labour: e.labour || '',
+                Description: e.description || '',
+                Remarks: e.remarks || '',
+                'Logged By': e.userName
+            }));
+
+            const worksheet = XLSX.utils.json_to_sheet(excelRows);
+            const workbook = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(workbook, worksheet, "Transport Log");
+            XLSX.writeFile(workbook, `Transport_Log_${type}_${todayStr}.xlsx`);
+        };
+
+        window.handleVehicleSelect = (v) => {
+            if (v === 'CUSTOM') {
+                state.isCustomVehicle = true;
+                state.selectedVehicleNumber = '';
+                state.selectedVehicleType = 'MAZDA';
+            } else {
+                state.isCustomVehicle = false;
+                const [no, type] = v.split('|');
+                state.selectedVehicleNumber = no;
+                state.selectedVehicleType = type;
+            }
+            render();
+        };
+
+        window.handleFormSubmit = async (e) => {
+            e.preventDefault();
+            const fd = new FormData(e.target);
+            const data = Object.fromEntries(fd.entries());
+            const finalNo = state.isCustomVehicle ? data.customNumber : state.selectedVehicleNumber;
+            const finalType = state.isCustomVehicle ? data.customType : state.selectedVehicleType;
+
+            if (!finalNo) { alert("Please provide/select a Vehicle Number"); return; }
+
+            try {
+                await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'transport_entries'), {
+                    ...data,
+                    vehicleNumber: finalNo.toUpperCase(),
+                    vehicleType: finalType,
+                    timestamp: Date.now(),
+                    userName: auth.currentUser.displayName || 'Cloud User'
+                });
+                state.view = 'feed'; render();
+            } catch(e) { alert("Sync Error: " + e.message); }
+        };
+
+        function subscribeToCentralSync() {
+            const q = query(collection(db, 'artifacts', appId, 'public', 'data', 'transport_entries'), limit(500));
+            onSnapshot(q, (snapshot) => {
+                state.entries = snapshot.docs.map(doc => doc.data()).sort((a,b) => b.timestamp - a.timestamp);
+                render();
+            }, (err) => {
+                console.error("Firestore error:", err);
+            });
+        }
+
+        // Start engine
+        initSystem();
+    </script>
+</body>
+</html>
